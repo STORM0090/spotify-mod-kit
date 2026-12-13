@@ -1,0 +1,13 @@
+# Personal settings (YouTube API key) and local state
+settings.json
+logs/
+diagnostics/
+*.zip
+
+# Private notes and local dev tools
+docs/
+tools/
+
+# Third-party loaders, downloaded by the installer
+extensions/spicy-lyrics.mjs
+extensions/spicy-lyric-translater.js
