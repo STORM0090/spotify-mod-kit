@@ -1,13 +1,19 @@
 // Local fixes for Spicetify on Spotify 1.3.x.
 // 1) Spicetify's class renaming reorders the card rules, so round cards (artists)
 //    keep a square coloured background behind the round photo. Make the wrapper round too.
+//    Plain class selectors only. An earlier version used
+//    `.main-cardImage-imageWrapper:has(> * > img[class*="..."])`, and an attribute
+//    selector on `class` inside :has() made Chromium re-match every card wrapper on ANY
+//    class change in the window. Spicy flips word/line classes all the time, so each flip
+//    cost a full-document style+layout pass (~150 ms) and lyrics stuttered after track changes.
+//    The wrapper itself carries the circular class (renamed by Spicetify to
+//    main-cardImage-circular, original hash GrixKggY7SwNQjHURBdU), so no :has() is needed.
 // 2) The translator's "connection indicator" dot pulses forever with an animated box-shadow.
 //    That keeps Chromium rebuilding frames at full screen refresh (240 Hz here) and roughly
 //    doubled the frame work on the lyrics page. The dot stays, only the pulse is removed.
 (function () {
   const css = `
-    .main-cardImage-imageWrapper:has(> * > img.main-cardImage-image[class*="GrixKggY7SwNQjHURBdU"]),
-    .main-cardImage-imageWrapper:has(> img.main-cardImage-image[class*="GrixKggY7SwNQjHURBdU"]),
+    .main-cardImage-imageWrapper.main-cardImage-circular,
     .main-cardImage-imageWrapper.GrixKggY7SwNQjHURBdU {
       border-radius: 50% !important;
     }
@@ -21,4 +27,50 @@
     document.head.appendChild(s);
   };
   document.head ? add() : document.addEventListener("DOMContentLoaded", add);
+
+  // 3) Spotify's own now-playing-bar CSS has
+  //      .HhJWIqCk_DWVpXI6k3zh:not(:has(.Q6F1xV8MLG392y6DrQvF)) { ...compact 32px button... }
+  //    (the sleep timer button without its "time left" label). Chromium cannot invalidate
+  //    :not(:has()) precisely, so EVERY node inserted anywhere in the window re-checked the
+  //    whole document (~125 ms per insertion). Spicy inserts lyric lines on every track change
+  //    and while scrolling, so lyrics stuttered for seconds. Replace the two rules with the same
+  //    declarations keyed on a class, and keep that class in sync with a tiny observer that only
+  //    watches the now playing bar for added/removed nodes.
+  const BTN = "HhJWIqCk_DWVpXI6k3zh", LABEL = "Q6F1xV8MLG392y6DrQvF", MARK = "smk-has-label";
+  const npbCss = `
+    .${BTN}:not(.${MARK}) { justify-content: center; gap: 0px; width: 32px; min-width: 32px; padding-inline: 0px; }
+    .${BTN}:not(.${MARK}) > :first-child { margin-inline: 0px; }
+  `;
+  const stripHasRules = () => {
+    let removed = 0;
+    for (const sheet of document.styleSheets) {
+      if (!(sheet.href || "").includes("dwp-now-playing-bar")) continue;
+      let rules; try { rules = sheet.cssRules; } catch { continue; }
+      for (let i = rules.length - 1; i >= 0; i--) {
+        const sel = rules[i].selectorText || "";
+        if (sel.includes(BTN) && sel.includes(":not(:has(")) { sheet.deleteRule(i); removed++; }
+      }
+    }
+    return removed;
+  };
+  const syncMarks = (root) => {
+    for (const b of root.getElementsByClassName(BTN)) b.classList.toggle(MARK, !!b.getElementsByClassName(LABEL).length);
+  };
+  let done = false;
+  const tryInstall = () => {
+    if (done) return true;
+    const bar = document.querySelector(".Root__now-playing-bar");
+    if (!bar || !stripHasRules()) return false;
+    const s = document.createElement("style");
+    s.id = "spotify-ui-fixes-npb";
+    s.textContent = npbCss;
+    document.head.appendChild(s);
+    syncMarks(bar);
+    new MutationObserver(() => syncMarks(bar)).observe(bar, { childList: true, subtree: true });
+    done = true;
+    return true;
+  };
+  // The bar and its stylesheet appear a little after start; give up after 2 minutes.
+  let tries = 0;
+  const iv = setInterval(() => { if (tryInstall() || ++tries > 240) clearInterval(iv); }, 500);
 })();

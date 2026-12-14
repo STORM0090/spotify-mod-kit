@@ -197,6 +197,27 @@
     cur = null;
   }
 
+  // Resolves once the Spicy page shows lyric lines (skeleton gone), or after 2.5 s for
+  // tracks without lyrics, and then waits for an idle moment (at most 1 s more).
+  function lyricsSettled(page) {
+    return new Promise((resolve) => {
+      const t0 = Date.now();
+      const ready = () => {
+        const sk = page.querySelector(".LyricsSkeleton");
+        const skVisible = sk && sk.offsetParent !== null && getComputedStyle(sk).opacity !== "0";
+        return !skVisible && page.querySelector(".LyricsContainer .line");
+      };
+      const check = () => {
+        if (ready() || Date.now() - t0 > 2500) {
+          if (window.requestIdleCallback) requestIdleCallback(() => resolve(), { timeout: 1000 });
+          else setTimeout(resolve, 0);
+        } else setTimeout(check, 150);
+      };
+      check();
+    });
+  }
+
+  let mountPending = 0; // token of a mount() that is waiting for the lyrics; the 2 s watchdog leaves it alone
   async function mount() {
     const token = ++mountToken;
     const page = mainPage();
@@ -209,6 +230,11 @@
     if (token !== mountToken) return;
     updateButton(entry);
     if (!entry || entry.idx < 0 || !entry.list[entry.idx]) return;
+    // The YouTube player runs on the same main thread as Spicy. Let Spicy draw the
+    // lyrics of the new track first, then start the iframe when the thread is idle.
+    mountPending = token;
+    try { await lyricsSettled(page); } finally { if (mountPending === token) mountPending = 0; }
+    if (token !== mountToken) return;
     const pick = entry.list[entry.idx];
     const frame = page.querySelector(".CanvasStage .CanvasStageFrame");
     if (!frame) return;
@@ -490,7 +516,7 @@
     const page = mainPage();
     if (!page) { if (cur) unmount(); return; }
     if (!page.querySelector("#MusicVideoToggle")) updateButton();
-    if (!cur || cur.page !== page || !cur.layer.isConnected || cur.uri !== P.data?.item?.uri) mount();
+    if (!cur || cur.page !== page || !cur.layer.isConnected || cur.uri !== P.data?.item?.uri) { if (!mountPending) mount(); }
     else { syncNow(false); evalVisible(); }
   }, 2000);
 
