@@ -5,7 +5,9 @@
   const CACHE = "music-video-bg:cache2";
   const QUOTA_KEY = "music-video-bg:quota";
   const ENABLED_KEY = "music-video-bg:enabled";
-  let enabled = localStorage.getItem(ENABLED_KEY) !== "0"; // global on/off (left click on the button)
+  // Global on/off (left click on the button). Off until the user turns it on once: a fresh
+  // install or an update never starts searching YouTube and loading players by itself.
+  let enabled = localStorage.getItem(ENABLED_KEY) === "1";
   if (!(window.Spicetify?.Player?.addEventListener && Spicetify.Platform && Spicetify.Player.getProgress && document.head)) {
     return setTimeout(MusicVideoBg, 500);
   }
@@ -295,7 +297,7 @@
     // Moving but out of sync for a while: YouTube is playing an ad. Say so once.
     if (moving && !inSync && P.isPlaying()) {
       cur.adSince = cur.adSince || now;
-      if (!cur.adNotified && now - cur.adSince > 4000) { cur.adNotified = true; Spicetify.showNotification?.("YouTube is playing an ad, the video will show up right after it"); }
+      if (!cur.adNotified && now - cur.adSince > 4000) { cur.adNotified = true; Spicetify.showNotification?.("Идёт реклама YouTube, клип появится после неё"); }
     } else if (inSync) cur.adSince = 0;
     return vidOk && durOk && i.playerState !== 0 && (i.currentTime || 0) > 0.2 && moving && inSync;
   }
@@ -313,7 +315,10 @@
     if (cur.dur && exp > cur.dur - 1) return; // past the clip's end: let it loop freely
     const now = (cur.info.currentTime || 0) + Math.min((Date.now() - cur.lastTAt) / 1000, 1.5);
     const sinceSeek = Date.now() - (cur.lastSeekAt || 0);
-    if ((force && sinceSeek > 1500) || (Math.abs(now - exp) > 4 && sinceSeek > 8000)) {
+    // Re-sync well inside the 3.5 s "visible" window. It used to wait for a 4 s drift, so a clip
+    // that settled 3.5-4 s behind (common after a mid-roll ad) was hidden for good and kept
+    // reporting an ad.
+    if ((force && sinceSeek > 1500) || (Math.abs(now - exp) > 1.5 && sinceSeek > 6000)) {
       cur.lastSeekAt = Date.now();
       post("seekTo", [exp + (cur.ready ? 0.8 : 0), true]); // small lead to absorb buffering
     }
@@ -357,7 +362,7 @@
   }
 
   async function searchMore(track) {
-    if (!quotaOk()) throw new Error("Daily search limit reached, try again tomorrow");
+    if (!quotaOk()) throw new Error("Лимит поиска на сегодня исчерпан");
     const c = loadCache();
     const e = c[track.uri] || {};
     const base = ((track.artists?.[0]?.name || "") + " " + cleanTitle(track.name)).trim();
@@ -370,12 +375,12 @@
 
   async function addByLink(track, text) {
     const id = parseYtId(text);
-    if (!id) throw new Error("That does not look like a YouTube link");
+    if (!id) throw new Error("Это не ссылка на YouTube");
     const before = loadCache()[track.uri]?.list || [];
     let idx = before.findIndex((x) => x.id === id);
     if (idx < 0) {
       const n = await addVideos(track.uri, [id], "link");
-      if (!n) throw new Error("This video cannot be embedded (blocked by its owner) or does not exist");
+      if (!n) throw new Error("Это видео нельзя встроить или его нет");
       idx = loadCache()[track.uri].list.findIndex((x) => x.id === id);
     }
     return idx;
@@ -394,9 +399,9 @@
       const offSel = !enabled || e.idx < 0;
       const off = mk("button", "mvbg-item" + (offSel ? " sel" : ""));
       off.append(mk("div", "mvbg-thumb mvbg-thumb-off", "✕"), Object.assign(mk("div", "mvbg-meta"), { innerHTML: "" }));
-      off.lastChild.append(mk("div", "mvbg-title", "No video"), mk("div", "mvbg-sub", "regular Spicy background"));
-      off.append(mk("span", "mvbg-act" + (offSel ? " on" : ""), offSel ? "✓ Current" : "Select"));
-      off.onclick = (ev) => { ev.stopPropagation(); choose(-1, "Video off, regular Spicy background"); };
+      off.lastChild.append(mk("div", "mvbg-title", "Без клипа"), mk("div", "mvbg-sub", "обычный фон Spicy"));
+      off.append(mk("span", "mvbg-act" + (offSel ? " on" : ""), offSel ? "✓ Сейчас" : "Выбрать"));
+      off.onclick = (ev) => { ev.stopPropagation(); choose(-1, "Клип выключен, обычный фон Spicy"); };
       list.append(off);
       e.list.forEach((x, i) => {
         const isOn = enabled && i === e.idx;
@@ -404,22 +409,22 @@
         const th = mk("div", "mvbg-thumb"); th.style.backgroundImage = `url(https://i.ytimg.com/vi/${x.id}/mqdefault.jpg)`;
         if (x.dur) th.append(mk("span", "mvbg-dur", fmtDur(x.dur)));
         const meta = mk("div", "mvbg-meta");
-        meta.append(mk("div", "mvbg-title", x.title || x.id), mk("div", "mvbg-sub", (x.channel || "") + (x.src === "link" ? " · your link" : x.src === "more" ? " · extra search" : "")));
-        b.append(th, meta, mk("span", "mvbg-act" + (isOn ? " on" : ""), isOn ? "✓ Playing" : "Use"));
+        meta.append(mk("div", "mvbg-title", x.title || x.id), mk("div", "mvbg-sub", (x.channel || "") + (x.src === "link" ? " · твоя ссылка" : x.src === "more" ? " · доп. поиск" : "")));
+        b.append(th, meta, mk("span", "mvbg-act" + (isOn ? " on" : ""), isOn ? "✓ На фоне" : "Поставить"));
         b.onclick = (ev) => { ev.stopPropagation(); choose(i); };
         list.append(b);
       });
       const tools = mk("div", "mvbg-tools");
-      const more = mk("button", "mvbg-btn", "Find more videos");
+      const more = mk("button", "mvbg-btn", "Найти ещё варианты");
       more.onclick = async (ev) => {
         ev.stopPropagation();
-        more.disabled = true; more.textContent = "Searching…";
-        try { const n = await searchMore(track); render(n ? `Added ${n} more` : "Nothing new found"); }
+        more.disabled = true; more.textContent = "Ищу…";
+        try { const n = await searchMore(track); render(n ? `Добавлено: ${n}` : "Ничего нового не нашлось"); }
         catch (err) { render(String(err.message || err)); }
       };
       const row = mk("div", "mvbg-row");
-      const inp = mk("input", "mvbg-input"); inp.placeholder = "Your own video: paste a YouTube link and press Enter";
-      const go = mk("button", "mvbg-btn", "Add");
+      const inp = mk("input", "mvbg-input"); inp.placeholder = "Свой клип: вставь ссылку YouTube и нажми Enter";
+      const go = mk("button", "mvbg-btn", "Добавить");
       const useLink = async () => {
         go.disabled = true;
         try { const i = await addByLink(track, inp.value); choose(i); }
@@ -437,10 +442,10 @@
     const choose = (idx, msg) => setTimeout(() => {
       selectClip(track.uri, idx);
       Spicetify.PopupModal.hide();
-      Spicetify.showNotification?.(msg || "Video selected. It shows up in a few seconds" + (idx >= 0 ? ", or right after a YouTube ad" : ""));
+      Spicetify.showNotification?.(msg || "Клип выбран, появится через несколько секунд");
     }, 0);
     render();
-    Spicetify.PopupModal.display({ title: "Background video: " + track.name, content: root, isLarge: true });
+    Spicetify.PopupModal.display({ title: "Клип на фоне: " + track.name, content: root, isLarge: true });
   }
 
   const ICON = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 5h11a2 2 0 0 1 2 2v2.2l3.4-2.3A1 1 0 0 1 22 7.7v8.6a1 1 0 0 1-1.6.8L17 14.8V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>';
@@ -458,7 +463,7 @@
         ev.stopPropagation();
         setEnabled(!enabled);
         unmount(); mount();
-        Spicetify.showNotification?.(enabled ? "Background videos on" : "Background videos off, lyrics only");
+        Spicetify.showNotification?.(enabled ? "Клипы на фоне включены" : "Клипы на фоне выключены");
       });
       b.addEventListener("contextmenu", (ev) => { ev.preventDefault(); ev.stopPropagation(); openMenu(); });
       const ref = vc.querySelector("#LyricsManager") || vc.querySelector("#SettingsToggle");
@@ -468,9 +473,9 @@
     const n = e?.list?.length || 0;
     const on = enabled && e && e.idx >= 0 && n > 0;
     b.classList.toggle("mv-off", !on);
-    const hint = "\nRight-click: choose another video";
-    b.title = !enabled ? "Background videos are off. Click to turn on" + hint
-      : (!e ? "Background video: searching…" : on ? `Video: ${e.list[e.idx].title}\nClick to turn videos off` : n ? "\"No video\" is chosen for this track. Click to turn videos off" : "No video found. Click to turn videos off") + hint;
+    const hint = "\nПравый клик: выбрать другой клип";
+    b.title = !enabled ? "Клипы на фоне выключены. Нажми, чтобы включить" + hint
+      : (!e ? "Клип: ищу…" : on ? `Клип: ${e.list[e.idx].title}\nНажми, чтобы выключить клипы` : n ? "Для этого трека выбрано «Без клипа». Нажми, чтобы выключить клипы" : "Клип не найден. Нажми, чтобы выключить клипы") + hint;
   }
 
   const menuCss = document.createElement("style");

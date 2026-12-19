@@ -93,6 +93,28 @@
     return out.map((l, i) => ({ ...l, end: out[i + 1]?.start ?? Math.min(l.start + 6000, durMs || l.start + 6000) }));
   }
 
+  // LRCLIB often only has line timings. Spicy draws such lyrics as a whole-line fill, which is
+  // hard to read; give every word an estimated slot inside its line (weighted by its letters,
+  // about 80 ms per letter, never longer than the gap to the next line) so Spicy can sweep the
+  // line word by word in its normal style.
+  function estimateWords(lines) {
+    return lines.map((l) => {
+      const parts = l.text.split(/\s+/).filter(Boolean);
+      const weight = parts.map((w) => (w.match(/[\p{L}\p{N}]/gu) || []).length + 1);
+      const total = weight.reduce((a, b) => a + b, 0) || 1;
+      const gap = Math.max(300, l.end - l.start);
+      const span = Math.min(gap, Math.max(600, total * 80 + 300));
+      let t = l.start;
+      const words = parts.map((text, i) => {
+        const dur = (span * weight[i]) / total;
+        const w = { text: i < parts.length - 1 ? text + " " : text, start: t, end: t + dur };
+        t += dur;
+        return w;
+      });
+      return { start: l.start, end: Math.min(l.end, l.start + span + 400), text: l.text, words };
+    });
+  }
+
   function buildTTML(lines, wordTiming, durMs) {
     const ps = lines
       .filter((l) => /\p{L}|\p{N}/u.test(l.text))
@@ -148,9 +170,10 @@
     const d = await lrclib(meta);
     if (!d || d.instrumental) return false;
     const words = await wordLines(d, durMs);
-    const lines = words || syncedLines(d, durMs);
+    const synced = words ? null : syncedLines(d, durMs);
+    const lines = words || (synced?.length ? estimateWords(synced) : null);
     if (!lines?.length) return false;
-    const ttml = buildTTML(lines, !!words, durMs);
+    const ttml = buildTTML(lines, true, durMs);
     if (!ttml) return false;
     await mgr.put(uri, ttml);
     try {
@@ -158,9 +181,47 @@
       if (!keys.includes(uri)) keys.push(uri);
       localStorage.setItem(KEYS, JSON.stringify(keys));
     } catch {}
-    console.log(TAG, `stored ${words ? "word" : "line"}-synced lyrics from LRCLIB for`, uri);
+    console.log(TAG, `stored ${words ? "word" : "estimated word"}-synced lyrics from LRCLIB for`, uri);
     return true;
   }
+
+  // ---------- tracks Spicy already has only line-synced (or unsynced) ----------
+  // Spicy keeps fetched lyrics in Cache Storage ("SpicyLyrics_LyricsStore_*", key = xpui URL + track id)
+  // and reads them before asking its server. A cached "Line"/"Static" entry would win forever, so when
+  // the playing track has one, put a word-timed LRCLIB version in the local library (which Spicy
+  // prefers once the cache entry is gone), drop the cache entry and let Spicy load the lyrics again.
+  const upgraded = new Set();
+  async function upgradeCachedLineLyrics() {
+    const item = Spicetify.Player.data?.item;
+    const id = item?.uri?.startsWith("spotify:track:") ? item.uri.split(":")[2] : null;
+    if (!id || upgraded.has(id)) return;
+    upgraded.add(id);
+    try {
+      const names = (await caches.keys()).filter((n) => n.startsWith("SpicyLyrics_LyricsStore"));
+      const key = location.origin + "/" + id;
+      for (const n of names) {
+        const cache = await caches.open(n);
+        const hit = await cache.match(key);
+        if (!hit) continue;
+        const type = (await hit.text()).match(/"Content":\{"Type":"(\w+)"/)?.[1];
+        if (type !== "Line" && type !== "Static") return;
+        if (!(await prepare(id))) return;
+        await cache.delete(key);
+        if (Spicetify.Player.data?.item?.uri !== item.uri) return;
+        console.log(TAG, `replaced cached ${type} lyrics with word-timed ones for`, item.uri);
+        Spicetify.Player.dispatchEvent?.(new Event("songchange"));
+        return;
+      }
+    } catch (e) {
+      console.warn(TAG, "cache upgrade", e);
+    }
+  }
+  const scheduleUpgrade = () => setTimeout(upgradeCachedLineLyrics, 2500);
+  (function hook() {
+    if (!window.Spicetify?.Player?.addEventListener) return setTimeout(hook, 500);
+    Spicetify.Player.addEventListener("songchange", scheduleUpgrade);
+    scheduleUpgrade();
+  })();
 
   // ---------- intercept the Spicy server answer ----------
   const fetchOrig = window.fetch.bind(window);
@@ -175,7 +236,12 @@
       const trackId = body.queries[idx].variables?.id;
       const data = JSON.parse(await res.clone().text());
       const job = (data.queries || []).find((j) => String(j.operationId) === String(idx));
-      if (!trackId || job?.result?.httpStatus !== 404) return res;
+      if (!trackId) return res;
+      const status = job?.result?.httpStatus;
+      // 404: no lyrics at all. 200 without any syllable data: line-synced or unsynced lyrics,
+      // which LRCLIB can usually give word by word (exact or estimated, see estimateWords).
+      const lineOnly = status === 200 && !JSON.stringify(job.result).includes('"Syllables"');
+      if (status !== 404 && !lineOnly) return res;
       if (!(await prepare(trackId))) return res;
       job.result.httpStatus = 503; // "queued": Spicy retries and then reads its local library
       return new Response(JSON.stringify(data), { status: res.status, statusText: res.statusText, headers: res.headers });

@@ -8,7 +8,8 @@
 //    cost a full-document style+layout pass (~150 ms) and lyrics stuttered after track changes.
 //    The wrapper itself carries the circular class (renamed by Spicetify to
 //    main-cardImage-circular, original hash GrixKggY7SwNQjHURBdU), so no :has() is needed.
-// 2) The translator's "connection indicator" dot pulses forever with an animated box-shadow.
+// 2) The translator's "connection indicator" dot pulses forever with an animated box-shadow
+//    (since SLT 2.3 as a "slt-ci-ring" animation on its ::after).
 //    That keeps Chromium rebuilding frames at full screen refresh (240 Hz here) and roughly
 //    doubled the frame work on the lyrics page. The dot stays, only the pulse is removed.
 (function () {
@@ -17,7 +18,17 @@
     .main-cardImage-imageWrapper.GrixKggY7SwNQjHURBdU {
       border-radius: 50% !important;
     }
-    .slt-ci-dot, .slt-ci-dot * { animation: none !important; }
+    .slt-ci-dot, .slt-ci-dot::before, .slt-ci-dot::after, .slt-ci-dot * { animation: none !important; }
+    /* 4) #main holds the whole app and always fills the window (its size comes from
+       width/height 100%, not from its content). Every tooltip, menu or popup Spotify
+       shows is inserted straight into <body>, which is a flex container, so each
+       insertion re-laid out the entire app; tooltips read sizes 7-10 times while
+       positioning, ~80 ms each: a 0.5-1 s freeze on hover. Size+layout containment
+       makes #main a layout boundary. Its box and look stay exactly the same. */
+    #main { contain: size layout; }
+    /* 5) Toasts (Spicetify.showNotification, Spicy, translator, video backgrounds) are capped
+       at 450 px and wrapped a word or two onto a second line. Allow up to 720 px. */
+    .notistack-Snackbar .e-101111-legacy-box--elevated { max-width: min(720px, 90vw) !important; }
   `;
   const add = () => {
     if (document.getElementById("spotify-ui-fixes")) return;
