@@ -97,3 +97,32 @@
   let tries = 0;
   const iv = setInterval(() => { if (tryInstall() || ++tries > 240) clearInterval(iv); }, 500);
 })();
+
+// 8) Sometimes Spotify started without Spicy Lyrics and every other mod. Spicetify registers a
+//    "tell me when everything is loaded" callback, but Spotify's module loader only runs such
+//    callbacks when one more file finishes loading. If everything was already loaded by then, the
+//    callback never ran, Spicetify.Player.origin stayed empty and all mods waited forever, with no
+//    error. Known upstream (spicetify/cli #4095, #4096, #4024), not fixed there as of 2.46.7.
+//    Once Spotify's main view exists, ask the loader to run its waiting callbacks: calling O()
+//    without arguments is what it does itself after each file. Does nothing on a normal start.
+(function () {
+  if (window.__smkStartRescue) return;
+  const state = (window.__smkStartRescue = { flushed: 0, at: null });
+  let tries = 0, waited = 0;
+  const iv = setInterval(() => {
+    if (window.Spicetify?.Player?.origin || ++tries > 240) return clearInterval(iv);
+    if (!document.querySelector(".main-view-container") || ++waited < 3) return;
+    try {
+      const queue = window.rspackChunk || window.rspackChunkclient_web || window.webpackChunkclient_web;
+      const loader = queue?.push([[Symbol()], {}, (r) => r]);
+      if (typeof loader?.O !== "function") return;
+      loader.O();
+      if (!state.flushed++) {
+        state.at = Math.round(performance.now());
+        console.warn("[spotify-ui-fixes] Spicetify was stuck at start, resumed it");
+      }
+    } catch (e) {
+      console.warn("[spotify-ui-fixes] start rescue", e);
+    }
+  }, 500);
+})();
