@@ -29,6 +29,18 @@
     /* 5) Toasts (Spicetify.showNotification, Spicy, translator, video backgrounds) are capped
        at 450 px and wrapped a word or two onto a second line. Allow up to 720 px. */
     .notistack-Snackbar .e-101111-legacy-box--elevated { max-width: min(720px, 90vw) !important; }
+    /* 6) The translator puts a small dot after every translated line ("Cached · Google" on
+       hover). Not wanted: hide it. */
+    .slt-quality-indicator { display: none !important; }
+    /* 7) Spotify keeps every cover image and every button on its own GPU layer all the time
+       (will-change), and the covers' 0.25 s fade-in never ends (fill-mode: forwards). The home
+       page alone has ~300 such layers, and Chromium re-sorted all of them on every frame of the
+       lyrics animation: 12 ms per frame, ~45 FPS next to the lyrics card. Release the layer
+       once the fade is over. The fade and the hover transitions still play (the browser makes a
+       layer by itself while something is moving). Keep will-change on the carousels: it helps. */
+    .main-image-image { will-change: auto !important; }
+    .main-image-image.main-image-loaded { opacity: 1; animation-fill-mode: none !important; }
+    #main button { will-change: auto !important; }
   `;
   const add = () => {
     if (document.getElementById("spotify-ui-fixes")) return;

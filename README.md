@@ -30,12 +30,16 @@ Videos need a free YouTube API key:
 3. Go to **Credentials → Create credentials → API key**. Restrict it to YouTube Data API v3.
 4. Paste the key into the window and press **Save key**.
 
-In Spotify, open the lyrics view and use the 🎥 button at the top:
+Videos are off until you turn them on. In Spotify, open the lyrics view and use the 🎥 button at the top:
 
 - **Left click**: videos on / off
 - **Right click**: pick another video or paste your own YouTube link
 
 The free quota covers about 95 new songs a day. Videos you've already found are remembered.
+
+## 🔄 Update
+
+Download the ZIP again, unzip it over the old folder (your YouTube key in `settings.json` stays) and press **Repair**. If you cloned the repo: `git pull`, then **Repair**.
 
 ## 🧰 Buttons
 
