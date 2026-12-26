@@ -220,15 +220,15 @@
     return lines?.length ? { lines, exact: !!words, durMs } : null;
   }
 
-  // Stores the track's LRCLIB lyrics in Spicy's library and returns them, or null.
-  async function prepare(trackId) {
+  // Returns the track's LRCLIB lyrics in Spicy's format, or null. With save they also go into Spicy's library.
+  async function prepare(trackId, save = true) {
     const uri = `spotify:track:${trackId}`;
     const hit = await lookup(trackId);
     if (!hit) return null;
     const ttml = buildTTML(hit.lines, true, hit.durMs);
     const lyrics = ttml && toSpicy(hit.lines, trackId);
     if (!lyrics) return null;
-    if (!(await mgr.getRaw(uri))) {
+    if (save && !(await mgr.getRaw(uri))) {
       await mgr.put(uri, ttml);
       try {
         const keys = JSON.parse(localStorage.getItem(KEYS) || "[]");
@@ -328,7 +328,9 @@
       // which LRCLIB can usually give word by word (exact or estimated, see estimateWords).
       const lineOnly = status === 200 && !JSON.stringify(job.result).includes('"Syllables"');
       if (status !== 404 && !lineOnly) return res;
-      const lyrics = await prepare(trackId);
+      // clientValidationState 0: Spicy's human check has not been passed, so the server held back its
+      // community lyrics. Show ours for now but do not save them: a saved copy would always win later.
+      const lyrics = await prepare(trackId, job.result.clientValidationState !== 0);
       if (!lyrics) return res;
       job.result.httpStatus = 200;
       job.result.data = pack(lyrics);
