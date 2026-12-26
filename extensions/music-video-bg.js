@@ -155,6 +155,7 @@
 #SpicyLyricsPage.mvbg-active:not(.CanvasImmersive) .CanvasStage { opacity:.75 !important; }
 #SpicyLyricsPage.mvbg-active .mvbg-layer { opacity:1; }
 #SpicyLyricsPage.mvbg-active.mvbg-hold .mvbg-layer { opacity:0; transition-duration:.25s; }
+#SpicyLyricsPage.mvbg-ad .mvbg-layer { opacity:0 !important; transition:none !important; }
 #SpicyLyricsPage.mvbg-active .CanvasStageFrame > .CanvasLayer { opacity:0 !important; transition:opacity 1s ease; }
 #SpicyLyricsPage.mvbg-forced .CanvasStage { z-index:1; }
 #SpicyLyricsPage.mvbg-forced .spicy-dynamic-bg { display:block !important; visibility:visible !important; opacity:1 !important; }
@@ -236,7 +237,7 @@
     try { cur.ro?.disconnect(); } catch {}
     cur.layer?.remove();
     clearTimeout(cur.cmdT); clearTimeout(cur.cleanT);
-    cur.page?.classList.remove("mvbg-active", "mvbg-hold");
+    cur.page?.classList.remove("mvbg-active", "mvbg-hold", "mvbg-ad");
     dropForced(cur.page);
     cur = null;
   }
@@ -300,7 +301,7 @@
     iframe.addEventListener("load", () => {
       const ping = () => { if (cur?.iframe === iframe) { try { iframe.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*"); } catch {} } };
       ping(); setTimeout(ping, 500); setTimeout(ping, 1500);
-      setTimeout(() => { post("addEventListener", ["onStateChange"]); post("addEventListener", ["onApiChange"]); noCaptions(); }, 600);
+      setTimeout(() => { for (const n of ["onStateChange", "onApiChange", "onAdStart", "onAdStateChange", "onAdEnd"]) post("addEventListener", [n]); noCaptions(); }, 600);
     });
   }
 
@@ -320,6 +321,27 @@
   // pauses and seeks; unloading the captions module does not.
   const noCaptions = () => post("setOption", ["captions", "track", {}]);
 
+  // YouTube ads play inside the same player, under the clip's own id and title. The player says so
+  // itself: ad events, and a progress bar with the ad's length instead of the clip's. Never guess from
+  // the position alone: an ad that starts together with the song looks like a clip in sync.
+  function checkAd() {
+    const i = cur.info, p = i.progressState;
+    const other = !!p?.duration && !!i.duration && Math.abs(p.duration - i.duration) > 3;
+    const ad = !!cur.adEvent || other;
+    if (ad === !!cur.ad) return;
+    cur.ad = ad;
+    clearTimeout(cur.adT);
+    if (ad) {
+      cur.page.classList.add("mvbg-ad");
+      const me = cur;
+      cur.adT = setTimeout(() => { if (cur === me && me.ad && !me.adNotified && P.isPlaying()) { me.adNotified = true; Spicetify.showNotification?.("Идёт реклама YouTube, клип появится после неё"); } }, 3000);
+    } else {
+      // Two ads often run back to back: stay hidden until the clip itself is up.
+      hold(); cur.lastSeekAt = 0; cur.seeks = 0; cur.landing = 0; cur.moveStart = Date.now();
+      cur.adT = setTimeout(() => { if (cur && !cur.ad) { cur.page.classList.remove("mvbg-ad"); syncNow(true); } }, 400);
+    }
+  }
+
   // Where the clip should be now. A clip clearly shorter than the song starts over before its end screen.
   function clipTarget(dur) {
     const e = expectedTime(), song = Number(P.data?.item?.duration?.milliseconds || P.data?.item?.metadata?.duration || 0) / 1000;
@@ -335,9 +357,13 @@
     let d; try { d = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data; } catch { return; }
     if (!d) return;
     if (d.event === "onApiChange") noCaptions();
+    if (d.event === "onAdStart" || (d.event === "onAdStateChange" && d.info > 0)) cur.adEvent = true;
+    if (d.event === "onAdEnd" || (d.event === "onAdStateChange" && d.info === 0)) cur.adEvent = false;
     const st0 = cur.info.playerState;
     if (d.event === "infoDelivery" && d.info) {
       Object.assign(cur.info, d.info);
+      const p = d.info.progressState; // the clip's own seekable progress is back: the ad is over even if its end event got lost
+      if (p?.allowSeeking && Math.abs(p.duration - cur.info.duration) < 1) cur.adEvent = false;
       if (!cur.ready) { cur.ready = true; post("mute"); noCaptions(); syncNow(true); }
     }
     if (d.event === "onStateChange" && typeof d.info === "number") cur.info.playerState = d.info;
@@ -347,10 +373,11 @@
       if (st === 3 || (st === -1 && st0 === 1) || (st === 1 && (st0 === 2 || st0 === 3))) hold();
       if (st === 1) noCaptions();
     }
+    checkAd();
     if (typeof i.currentTime === "number" && i.currentTime !== cur.lastT) {
       const jump = Math.abs(i.currentTime - cur.lastT - ((now - cur.lastTAt) / 1000) * cur.rate);
       if (!cur.lastTAt || now - cur.lastTAt > 4000) cur.moveStart = now;
-      if (jump > 3 && now - (cur.lastSeekAt || 0) > 3000) { cur.lastSeekAt = 0; cur.seeks = 0; hold(); } // an ad ended: catch up at once
+      if (jump > 3 && now - (cur.lastSeekAt || 0) > 3000) { cur.lastSeekAt = 0; cur.seeks = 0; hold(); }
       cur.lastT = i.currentTime; cur.lastTAt = now;
     }
     evalVisible();
@@ -362,17 +389,10 @@
     const durOk = !cur.dur || !i.duration || Math.abs(i.duration - cur.dur) < 4;
     const now = Date.now();
     const moving = now - cur.lastTAt < 1800 && now - cur.moveStart > 2500;
-    // Pre-roll ads report their own time under the clip's id and ignore seeks, so an
-    // ad never lines up with the track position: require the clip to be in sync.
     const target = clipTarget(cur.dur);
     const inSync = Math.abs(clipTime() - target) < 3.5;
     const beforeEnd = !cur.dur || target < cur.dur - 1;
-    // Moving but out of sync for a while: YouTube is playing an ad. Say so once.
-    if (moving && !inSync && beforeEnd && P.isPlaying()) {
-      cur.adSince = cur.adSince || now;
-      if (!cur.adNotified && now - cur.adSince > 7000) { cur.adNotified = true; Spicetify.showNotification?.("Идёт реклама YouTube, клип появится после неё"); }
-    } else if (inSync) cur.adSince = 0;
-    const ok = vidOk && durOk && i.playerState !== 0 && !cur.stalled && (i.currentTime || 0) > 0.2 && moving && inSync && beforeEnd;
+    const ok = !cur.ad && vidOk && durOk && i.playerState !== 0 && !cur.stalled && (i.currentTime || 0) > 0.2 && moving && inSync && beforeEnd;
     if (ok) learnShape();
     return ok && !cur.shapeBusy && now >= cur.cleanAt;
   }
@@ -399,6 +419,7 @@
     if (!cur?.ready || document.hidden) return; // hidden window: the engine pauses the clip anyway
     const now = Date.now(), sinceSeek = now - (cur.lastSeekAt || 0);
     if (!P.isPlaying()) { if (cur.info.playerState !== 2) post("pauseVideo"); cur.wasPaused = true; return; }
+    if (cur.ad) return; // ads ignore seeks
     const target = clipTarget(cur.dur), d = target - clipTime(), far = Math.abs(d);
     if (cur.dur && target > cur.dur - 1) return; // the clip is over, the song goes on for a moment
     const stuck = now - cur.lastTAt > 1500;
@@ -624,5 +645,5 @@
     else { if (P.isPlaying()) noCaptions(); syncNow(false); evalVisible(); }
   }, 2000);
 
-  window.MusicVideoBg = { get state() { return cur && { uri: cur.uri, vid: cur.vid, dur: cur.dur, ar: cur.ar, bars: cur.bars, rate: cur.rate, lead: cur.lead, seeks: cur.seeks, drift: +(clipTarget(cur.dur) - clipTime()).toFixed(2), info: cur.info, shown: cur.page.classList.contains("mvbg-active") && !cur.page.classList.contains("mvbg-hold") }; }, cache: loadCache, remount: () => { unmount(); mount(); } };
+  window.MusicVideoBg = { get state() { return cur && { uri: cur.uri, vid: cur.vid, dur: cur.dur, ar: cur.ar, bars: cur.bars, rate: cur.rate, lead: cur.lead, seeks: cur.seeks, ad: !!cur.ad, drift: +(clipTarget(cur.dur) - clipTime()).toFixed(2), info: cur.info, shown: cur.page.classList.contains("mvbg-active") && !cur.page.classList.contains("mvbg-hold") && !cur.ad }; }, cache: loadCache, remount: () => { unmount(); mount(); } };
 })();

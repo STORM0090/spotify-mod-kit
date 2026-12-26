@@ -1,7 +1,7 @@
 // Spicy Lyrics + LRCLIB bridge (local addition).
 // When the Spicy Lyrics server has no lyrics for a track, this fetches them from
-// LRCLIB, stores them in Spicy's own local lyrics library as TTML, and turns the
-// "not found" answer into "queued", so Spicy retries and shows them in its own design.
+// LRCLIB, stores them in Spicy's own local lyrics library as TTML, and puts them into
+// the server's "not found" answer, so Spicy shows them at once in its own design.
 (function SpicyLrclibBridge() {
   if (window.__spicyLrclibBridge) return;
   window.__spicyLrclibBridge = true;
@@ -57,10 +57,11 @@
     return d;
   }
 
+  const loadYaml = () => import("https://cdn.jsdelivr.net/npm/js-yaml@4.1.1/dist/js-yaml.mjs");
   async function wordLines(d, durMs) {
     if (!d?.lyricsfile) return null;
     try {
-      const yaml = await import("https://cdn.jsdelivr.net/npm/js-yaml@4.1.1/dist/js-yaml.mjs");
+      const yaml = await loadYaml();
       const data = yaml.load(d.lyricsfile);
       const lines = (data?.lines || []).filter((l) => typeof l.text === "string" && Number.isFinite(l.start_ms));
       const withWords = lines.filter((l) => Array.isArray(l.words) && l.words.length && l.words.map((w) => w.text).join("") === l.text);
@@ -135,6 +136,44 @@
     );
   }
 
+  // The same lines as the object Spicy's server would send (and its TTML parser would build).
+  function toSpicy(lines, id) {
+    const sec = (ms) => Math.max(0, Math.round(ms)) / 1000;
+    const Content = lines
+      .filter((l) => /\p{L}|\p{N}/u.test(l.text))
+      .map((l) => {
+        const words = l.words.filter((w) => w.text.trim());
+        const Syllables = words.map((w, i) => ({
+          Text: w.text.trim(),
+          IsPartOfWord: i < words.length - 1 && !/\s$/.test(w.text),
+          StartTime: sec(w.start),
+          EndTime: sec(Math.max(w.end, w.start + 1)),
+        }));
+        const StartTime = Math.min(sec(l.start), ...Syllables.map((x) => x.StartTime));
+        const EndTime = Math.max(sec(l.end), ...Syllables.map((x) => x.EndTime));
+        return { Type: "Vocal", OppositeAligned: false, Lead: { Syllables, StartTime, EndTime } };
+      });
+    if (!Content.length) return null;
+    return { Type: "Syllable", StartTime: Content[0].Lead.StartTime, Content, EndTime: Content[Content.length - 1].Lead.EndTime, id, source: "ldb" };
+  }
+
+  // Spicy's wire format (SLObjPack): [values, stream]. Stream: value index, or -1 object, -2 array,
+  // -4 empty array, -5 one-item array, -6 empty object.
+  function pack(root) {
+    const values = [], index = new Map(), stream = [];
+    const ref = (v) => { if (!index.has(v)) { index.set(v, values.length); values.push(v); } return index.get(v); };
+    (function walk(v) {
+      if (v === null || typeof v !== "object") { stream.push(ref(v)); return; }
+      if (Array.isArray(v)) {
+        if (!v.length) stream.push(-4); else if (v.length === 1) stream.push(-5); else stream.push(-2, v.length);
+        v.forEach(walk); return;
+      }
+      const keys = Object.keys(v);
+      if (!keys.length) { stream.push(-6); return; }
+      stream.push(-1, keys.length, ...keys.map(ref)); keys.forEach((k) => walk(v[k]));
+    })(root);
+    return [values, stream];
+  }
 
   // ---------- Spicy's local lyrics library (IndexedDB "spicylyrics" / "lyricsStore") ----------
   function openStore(mode) {
@@ -155,34 +194,50 @@
   };
 
   // ---------- storing into Spicy's local library ----------
-  const pending = new Map();
-  function prepare(trackId) {
-    if (!pending.has(trackId)) pending.set(trackId, doPrepare(trackId).finally(() => setTimeout(() => pending.delete(trackId), 30000)));
-    return pending.get(trackId);
+  // Looking a track up (network) and storing it are separate: upcoming tracks are only looked up, so
+  // better lyrics from Spicy's own server still win when the track starts.
+  const found = new Map(); // track id -> Promise<{ lines, exact } | null>
+  const itemById = (id) => { const d = Spicetify.Player.data; return [d?.item, ...(d?.nextItems || []).slice(0, 5)].find((x) => x?.uri === `spotify:track:${id}`); };
+  function lookup(trackId) {
+    if (!found.has(trackId)) {
+      const item = itemById(trackId);
+      if (!item) return Promise.resolve(null);
+      const p = doLookup(item);
+      found.set(trackId, p);
+      p.catch(() => found.delete(trackId)); // a network error may be tried again
+      if (found.size > 12) found.delete(found.keys().next().value);
+    }
+    return found.get(trackId);
   }
-  async function doPrepare(trackId) {
-    const item = Spicetify.Player.data?.item;
-    if (!item || item.uri !== `spotify:track:${trackId}`) return false;
-    const uri = item.uri;
-    if (await mgr.getRaw(uri)) return false; // already stored, nothing new to add
-    const meta = item.metadata || {};
+  async function doLookup(item) {
+    const meta = { ...item.metadata, title: item.metadata?.title || item.name };
     const durMs = Number(meta.duration) || 0;
     const d = await lrclib(meta);
-    if (!d || d.instrumental) return false;
+    if (!d || d.instrumental) return null;
     const words = await wordLines(d, durMs);
     const synced = words ? null : syncedLines(d, durMs);
     const lines = words || (synced?.length ? estimateWords(synced) : null);
-    if (!lines?.length) return false;
-    const ttml = buildTTML(lines, true, durMs);
-    if (!ttml) return false;
-    await mgr.put(uri, ttml);
-    try {
-      const keys = JSON.parse(localStorage.getItem(KEYS) || "[]");
-      if (!keys.includes(uri)) keys.push(uri);
-      localStorage.setItem(KEYS, JSON.stringify(keys));
-    } catch {}
-    console.log(TAG, `stored ${words ? "word" : "estimated word"}-synced lyrics from LRCLIB for`, uri);
-    return true;
+    return lines?.length ? { lines, exact: !!words, durMs } : null;
+  }
+
+  // Stores the track's LRCLIB lyrics in Spicy's library and returns them, or null.
+  async function prepare(trackId) {
+    const uri = `spotify:track:${trackId}`;
+    const hit = await lookup(trackId);
+    if (!hit) return null;
+    const ttml = buildTTML(hit.lines, true, hit.durMs);
+    const lyrics = ttml && toSpicy(hit.lines, trackId);
+    if (!lyrics) return null;
+    if (!(await mgr.getRaw(uri))) {
+      await mgr.put(uri, ttml);
+      try {
+        const keys = JSON.parse(localStorage.getItem(KEYS) || "[]");
+        if (!keys.includes(uri)) keys.push(uri);
+        localStorage.setItem(KEYS, JSON.stringify(keys));
+      } catch {}
+      console.log(TAG, `stored ${hit.exact ? "word" : "estimated word"}-synced lyrics from LRCLIB for`, uri);
+    }
+    return lyrics;
   }
 
   // ---------- tracks Spicy already has only line-synced (or unsynced) ----------
@@ -191,59 +246,92 @@
   // the playing track has one, put a word-timed LRCLIB version in the local library (which Spicy
   // prefers once the cache entry is gone), drop the cache entry and let Spicy load the lyrics again.
   const upgraded = new Set();
-  async function upgradeCachedLineLyrics() {
-    const item = Spicetify.Player.data?.item;
-    const id = item?.uri?.startsWith("spotify:track:") ? item.uri.split(":")[2] : null;
-    if (!id || upgraded.has(id)) return;
+  // Returns true when the cached copy was replaced.
+  async function upgradeCached(id) {
+    if (upgraded.has(id)) return false;
     upgraded.add(id);
+    const names = (await caches.keys()).filter((n) => n.startsWith("SpicyLyrics_LyricsStore"));
+    const key = location.origin + "/" + id;
+    for (const n of names) {
+      const cache = await caches.open(n);
+      const hit = await cache.match(key);
+      if (!hit) continue;
+      const type = (await hit.text()).match(/"Content":\{"Type":"(\w+)"/)?.[1];
+      if (type !== "Line" && type !== "Static") return false;
+      if (!(await prepare(id))) return false;
+      await cache.delete(key);
+      console.log(TAG, `replaced cached ${type} lyrics with word-timed ones for`, id);
+      return true;
+    }
+    return false;
+  }
+  const trackId = (item) => (item?.uri?.startsWith("spotify:track:") ? item.uri.split(":")[2] : null);
+  async function upgradeCurrent() {
+    const id = trackId(Spicetify.Player.data?.item);
+    if (!id) return;
     try {
-      const names = (await caches.keys()).filter((n) => n.startsWith("SpicyLyrics_LyricsStore"));
-      const key = location.origin + "/" + id;
-      for (const n of names) {
-        const cache = await caches.open(n);
-        const hit = await cache.match(key);
-        if (!hit) continue;
-        const type = (await hit.text()).match(/"Content":\{"Type":"(\w+)"/)?.[1];
-        if (type !== "Line" && type !== "Static") return;
-        if (!(await prepare(id))) return;
-        await cache.delete(key);
-        if (Spicetify.Player.data?.item?.uri !== item.uri) return;
-        console.log(TAG, `replaced cached ${type} lyrics with word-timed ones for`, item.uri);
-        Spicetify.Player.dispatchEvent?.(new Event("songchange"));
-        return;
-      }
+      if ((await upgradeCached(id)) && trackId(Spicetify.Player.data?.item) === id) Spicetify.Player.dispatchEvent?.(new Event("songchange"));
     } catch (e) {
       console.warn(TAG, "cache upgrade", e);
     }
   }
-  const scheduleUpgrade = () => setTimeout(upgradeCachedLineLyrics, 2500);
+
+  // While a song plays, get the next one ready: nothing is left to load when it starts.
+  async function prepareNext() {
+    const id = trackId(Spicetify.Player.data?.nextItems?.[0]);
+    if (!id) return;
+    try {
+      if (await mgr.getRaw(`spotify:track:${id}`)) return;
+      for (const n of await caches.keys()) {
+        if (!n.startsWith("SpicyLyrics_LyricsStore")) continue;
+        if (await (await caches.open(n)).match(location.origin + "/" + id)) { await upgradeCached(id); return; }
+      }
+      await lookup(id);
+    } catch (e) {
+      console.warn(TAG, "next track", e);
+    }
+  }
+  let nextTimer = 0;
+  const scheduleUpgrade = () => {
+    setTimeout(upgradeCurrent, 2500);
+    clearTimeout(nextTimer);
+    nextTimer = setTimeout(prepareNext, 5000);
+  };
   (function hook() {
     if (!window.Spicetify?.Player?.addEventListener) return setTimeout(hook, 500);
     Spicetify.Player.addEventListener("songchange", scheduleUpgrade);
     scheduleUpgrade();
+    setTimeout(() => loadYaml().catch(() => {}), 8000);
   })();
 
   // ---------- intercept the Spicy server answer ----------
   const fetchOrig = window.fetch.bind(window);
   window.fetch = async function (input, init) {
-    const res = await fetchOrig(input, init);
+    let trackId = null, idx = -1;
     try {
       const url = typeof input === "string" ? input : input?.url;
-      if (!url || !url.startsWith(API) || typeof init?.body !== "string") return res;
-      const body = JSON.parse(init.body);
-      const idx = (body.queries || []).findIndex((q) => q.operation === "lyrics");
-      if (idx < 0 || !res.ok) return res;
-      const trackId = body.queries[idx].variables?.id;
+      if (url?.startsWith(API) && typeof init?.body === "string") {
+        const queries = JSON.parse(init.body).queries || [];
+        idx = queries.findIndex((q) => q.operation === "lyrics");
+        trackId = queries[idx]?.variables?.id || null;
+        if (trackId) lookup(trackId).catch(() => {}); // ask LRCLIB at the same time, not after the answer
+      }
+    } catch {}
+    const res = await fetchOrig(input, init);
+    if (!trackId || !res.ok) return res;
+    try {
       const data = JSON.parse(await res.clone().text());
       const job = (data.queries || []).find((j) => String(j.operationId) === String(idx));
-      if (!trackId) return res;
+      if (!job?.result) return res;
       const status = job?.result?.httpStatus;
       // 404: no lyrics at all. 200 without any syllable data: line-synced or unsynced lyrics,
       // which LRCLIB can usually give word by word (exact or estimated, see estimateWords).
       const lineOnly = status === 200 && !JSON.stringify(job.result).includes('"Syllables"');
       if (status !== 404 && !lineOnly) return res;
-      if (!(await prepare(trackId))) return res;
-      job.result.httpStatus = 503; // "queued": Spicy retries and then reads its local library
+      const lyrics = await prepare(trackId);
+      if (!lyrics) return res;
+      job.result.httpStatus = 200;
+      job.result.data = pack(lyrics);
       return new Response(JSON.stringify(data), { status: res.status, statusText: res.statusText, headers: res.headers });
     } catch (e) {
       console.warn(TAG, e);
