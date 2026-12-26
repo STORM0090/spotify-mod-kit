@@ -114,27 +114,34 @@
   }
   function setIdx(uri, idx) { const c = loadCache(); if (c[uri]) { c[uri].idx = idx; c[uri].ts = Date.now(); saveCache(c); } }
 
-  // Black bars burned into the clip: measured on YouTube's auto frames (25/50/75 %).
-  async function measureLetterbox(id) {
-    const fracs = [];
+  // Black bars burned into the clip, as fractions of the clip's own picture: { y, x }.
+  // Measured on YouTube's auto frames (25/50/75 %). Those are 16:9 or 4:3 pictures with the clip
+  // fitted inside, so the clip's real aspect ratio is needed to tell padding from burned-in bars
+  // (old clips are often 4:3 or 5:4 with a widescreen film inside).
+  async function measureBars(id, ar) {
+    const found = [];
     for (const n of [1, 2, 3]) {
       try {
-        let r = await fetch(`https://i.ytimg.com/vi/${id}/maxres${n}.jpg`), pad = 0;
-        if (!r.ok) { r = await fetch(`https://i.ytimg.com/vi/${id}/sd${n}.jpg`); pad = 60; } // sd frames are 640x480 with 60px padding
+        let r = await fetch(`https://i.ytimg.com/vi/${id}/maxres${n}.jpg`);
+        if (!r.ok) r = await fetch(`https://i.ytimg.com/vi/${id}/sd${n}.jpg`);
+        if (!r.ok) r = await fetch(`https://i.ytimg.com/vi/${id}/hq${n}.jpg`);
         if (!r.ok) continue;
         const bmp = await createImageBitmap(await r.blob());
         const w = bmp.width, h = bmp.height;
         const cv = new OffscreenCanvas(w, h), g = cv.getContext("2d"); g.drawImage(bmp, 0, 0);
         const d = g.getImageData(0, 0, w, h).data;
-        const lum = (y) => { let s = 0, k = 0; for (let x = 0; x < w; x += 4) { const i = (y * w + x) * 4; s += Math.max(d[i], d[i + 1], d[i + 2]); k++; } return s / k; };
-        let top = pad; while (top < h * 0.3 && lum(top) < 16) top++;
-        let bot = pad; while (bot < h * 0.3 && lum(h - 1 - bot) < 16) bot++;
-        fracs.push(Math.max(0, Math.min(top, bot) - pad) / (h - 2 * pad));
+        const ph = Math.min(h, w / ar), pw = Math.min(w, h * ar); // the clip inside the frame
+        const y0 = Math.ceil((h - ph) / 2), x0 = Math.ceil((w - pw) / 2);
+        const px = (x, y) => { const i = (y * w + x) * 4; return Math.max(d[i], d[i + 1], d[i + 2]); };
+        const row = (y) => { let t = 0, k = 0; for (let x = x0; x < w - x0; x += 4) { t += px(x, y); k++; } return t / k; };
+        const col = (x) => { let t = 0, k = 0; for (let y = y0; y < h - y0; y += 4) { t += px(x, y); k++; } return t / k; };
+        const run = (line, a, b, max) => { let i = 0; while (i < max && line(a + i) < 16 && line(b - i) < 16) i++; return i; };
+        found.push([run(row, y0, h - 1 - y0, ph * 0.27) / ph, run(col, x0, w - 1 - x0, pw * 0.27) / pw]);
       } catch {}
     }
-    if (!fracs.length) return 0;
-    const f = Math.min(...fracs); // a frame without bars wins: avoid cropping on dark scenes
-    return f > 0.02 ? Math.min(f, 0.2) : 0;
+    // A frame without bars wins: a dark scene must not be cropped.
+    const min = (k) => { const v = found.length ? Math.min(...found.map((b) => b[k])) : 0; return v > 0.012 ? +(v + 0.006).toFixed(4) : 0; };
+    return { y: min(0), x: min(1) };
   }
 
   // ---------- styles ----------
@@ -147,6 +154,7 @@
 #SpicyLyricsPage.mvbg-active .CanvasStage { visibility:visible !important; display:block !important; }
 #SpicyLyricsPage.mvbg-active:not(.CanvasImmersive) .CanvasStage { opacity:.75 !important; }
 #SpicyLyricsPage.mvbg-active .mvbg-layer { opacity:1; }
+#SpicyLyricsPage.mvbg-active.mvbg-hold .mvbg-layer { opacity:0; transition-duration:.25s; }
 #SpicyLyricsPage.mvbg-active .CanvasStageFrame > .CanvasLayer { opacity:0 !important; transition:opacity 1s ease; }
 #SpicyLyricsPage.mvbg-forced .CanvasStage { z-index:1; }
 #SpicyLyricsPage.mvbg-forced .spicy-dynamic-bg { display:block !important; visibility:visible !important; opacity:1 !important; }
@@ -165,37 +173,71 @@
   }
   const expectedTime = () => (P.getProgress() || 0) / 1000;
 
-  // Cover the stage, cropping burned-in black bars and YouTube's title/"more videos" strips.
+  // Cover the stage. The player gets the clip's own shape (no padding from YouTube), then burned-in
+  // black bars and a thin safety edge are cropped away.
   function sizeIframe() {
     if (!cur?.layer || !cur.iframe) return;
     const r = cur.layer.getBoundingClientRect();
     if (!r.width || !r.height) return;
-    const crop = Math.max(cur.lb || 0, 0.08);
-    let h = r.height / (1 - 2 * crop), w = (h * 16) / 9;
-    const minW = r.width / (1 - 2 * 0.04);
-    if (w < minW) { w = minW; h = (w * 9) / 16; }
-    const k = Math.max(1, w / 1920); // YouTube picks quality from the player size
+    const ar = cur.ar || 16 / 9;
+    const cy = Math.max(cur.bars?.y || 0, 0.08), cx = Math.max(cur.bars?.x || 0, 0.04);
+    const h = Math.max(r.height / (1 - 2 * cy), r.width / (1 - 2 * cx) / ar), w = h * ar;
+    const k = Math.max(1, w / 1920, h / 1080); // YouTube picks quality from the player size
     cur.iframe.style.width = Math.ceil(w / k) + "px";
     cur.iframe.style.height = Math.ceil(h / k) + "px";
     cur.iframe.style.transform = "translate(-50%,-50%) scale(" + k.toFixed(4) + ")";
   }
 
+  // The player reports where the picture sits inside it: that is the clip's real shape. At first it
+  // reports the whole player (or an ad's shape), so keep comparing instead of trusting the first value.
+  function learnShape() {
+    const q = cur?.info?.videoContentRect;
+    if (!q?.width || !q.height || cur.shapeBusy) return;
+    const ar = Math.min(3, Math.max(0.4, q.width / q.height)), known = cur.ar || 16 / 9;
+    const changed = Math.abs(ar / known - 1) > 0.015;
+    if (!changed && cur.bars) return;
+    if (changed && (cur.shapes = (cur.shapes || 0) + 1) > 5) return;
+    const me = cur;
+    if (changed) { cur.ar = ar; sizeIframe(); }
+    cur.shapeBusy = true;
+    const shape = cur.ar || known;
+    measureBars(cur.vid, shape).catch(() => ({ y: 0, x: 0 })).then((bars) => {
+      patchItem(me.uri, me.vid, { ar: +shape.toFixed(4), bars });
+      me.bars = bars; me.shapeBusy = false;
+      if (cur === me) { sizeIframe(); evalVisible(); }
+    });
+  }
+
   // Tracks without a Spotify canvas use Spicy's cover layout, where its own background
   // paints over the canvas spot. While a clip shows, switch to the canvas layout.
+  // In that layout Spicy pins its button panel to the top corner in fullscreen, measured from the cover
+  // spot ("--CanvasSquareTop" on the NowBar). It only measures while its own canvas plays, so without
+  // this the panel hangs in the middle of the left side.
+  function placePanel() {
+    if (!cur?.page?.classList.contains("mvbg-forced")) return;
+    const bar = cur.page.querySelector(".NowBar"), box = bar?.querySelector(".Header > .MediaBox");
+    if (box) bar.style.setProperty("--CanvasSquareTop", Math.round(box.getBoundingClientRect().top - bar.getBoundingClientRect().top) + "px");
+  }
+  function dropForced(p) {
+    if (!p?.classList.contains("mvbg-forced")) return;
+    p.classList.remove("CanvasImmersive", "mvbg-forced");
+    p.querySelector(".NowBar")?.style.removeProperty("--CanvasSquareTop");
+  }
   function setActive(on) {
     if (!cur) return;
     const p = cur.page;
     p.classList.toggle("mvbg-active", on);
     p.querySelectorAll(".CanvasStageFrame > .CanvasLayer video").forEach((v) => { if (on) { if (!v.paused) { v.pause(); v.dataset.mvbgPaused = "1"; } } else if (v.dataset.mvbgPaused) { delete v.dataset.mvbgPaused; v.play().catch(() => {}); } });
-    if (on && !p.classList.contains("CanvasImmersive")) { p.classList.add("CanvasImmersive", "mvbg-forced"); }
-    if (!on && p.classList.contains("mvbg-forced")) { p.classList.remove("CanvasImmersive", "mvbg-forced"); }
+    if (on && !p.classList.contains("CanvasImmersive")) { p.classList.add("CanvasImmersive", "mvbg-forced"); for (const t of [0, 350, 1000]) setTimeout(placePanel, t); }
+    if (!on) dropForced(p);
   }
   function unmount() {
     if (!cur) return;
     try { cur.ro?.disconnect(); } catch {}
     cur.layer?.remove();
-    cur.page?.classList.remove("mvbg-active");
-    if (cur.page?.classList.contains("mvbg-forced")) cur.page.classList.remove("CanvasImmersive", "mvbg-forced");
+    clearTimeout(cur.cmdT); clearTimeout(cur.cleanT);
+    cur.page?.classList.remove("mvbg-active", "mvbg-hold");
+    dropForced(cur.page);
     cur = null;
   }
 
@@ -232,6 +274,7 @@
     if (token !== mountToken) return;
     updateButton(entry);
     if (!entry || entry.idx < 0 || !entry.list[entry.idx]) return;
+    // No "loop"/"playlist" parameters: they add previous/next buttons to YouTube's overlay.
     // The YouTube player runs on the same main thread as Spicy. Let Spicy draw the
     // lyrics of the new track first, then start the iframe when the thread is idle.
     mountPending = token;
@@ -243,41 +286,71 @@
     const layer = document.createElement("div");
     layer.className = "mvbg-layer";
     const iframe = document.createElement("iframe");
-    const start = Math.floor(expectedTime() % Math.max(pick.dur || 1, 1));
-    const params = new URLSearchParams({ autoplay: "1", mute: "1", controls: "0", disablekb: "1", fs: "0", iv_load_policy: "3", cc_load_policy: "0", modestbranding: "1", rel: "0", playsinline: "1", enablejsapi: "1", loop: "1", playlist: pick.id, start: String(start), origin: location.origin });
+    const start = Math.floor(clipTarget(pick.dur));
+    const params = new URLSearchParams({ autoplay: "1", mute: "1", controls: "0", disablekb: "1", fs: "0", iv_load_policy: "3", modestbranding: "1", rel: "0", playsinline: "1", enablejsapi: "1", start: String(start), origin: location.origin });
     iframe.src = "https://www.youtube-nocookie.com/embed/" + pick.id + "?" + params;
     iframe.allow = "autoplay; encrypted-media";
     iframe.setAttribute("tabindex", "-1");
     layer.appendChild(iframe);
     frame.appendChild(layer);
-    cur = { uri: track.uri, page, layer, iframe, vid: pick.id, dur: pick.dur, lb: pick.lb, ready: false, info: {}, lastT: 0, lastTAt: 0, moveStart: 0 };
-    const ro = new ResizeObserver(sizeIframe); ro.observe(layer); cur.ro = ro;
+    cur = { uri: track.uri, page, layer, iframe, vid: pick.id, dur: pick.dur, ar: pick.ar, bars: pick.bars, ready: false, info: {}, lastT: 0, lastTAt: 0, moveStart: 0, rate: 1, lead: 0.8, seeks: 0, cleanAt: Date.now() + OVERLAY_MS };
+    const ro = new ResizeObserver(() => { sizeIframe(); placePanel(); setTimeout(placePanel, 400); }); ro.observe(layer); cur.ro = ro;
+    const bar = page.querySelector(".NowBar"); if (bar) ro.observe(bar);
     sizeIframe();
-    if (pick.lb === undefined) {
-      measureLetterbox(pick.id).then((lb) => { patchItem(track.uri, pick.id, { lb }); if (cur?.vid === pick.id) { cur.lb = lb; sizeIframe(); } });
-    }
     iframe.addEventListener("load", () => {
       const ping = () => { if (cur?.iframe === iframe) { try { iframe.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*"); } catch {} } };
       ping(); setTimeout(ping, 500); setTimeout(ping, 1500);
-      setTimeout(() => { post("addEventListener", ["onStateChange"]); post("unloadModule", ["captions"]); post("unloadModule", ["cc"]); }, 600);
+      setTimeout(() => { post("addEventListener", ["onStateChange"]); post("addEventListener", ["onApiChange"]); noCaptions(); }, 600);
     });
   }
 
-  // Messages from the YouTube player. The clip becomes visible only after the real
-  // video (not a pre-roll ad) has been playing for a few seconds, so YouTube's own
-  // start-up overlays have faded out by then.
+  // YouTube's embed paints its own play/pause buttons over the video for about 4 s after every start,
+  // seek and re-buffering, and nothing in the embed API turns that off. So: keep those moments rare
+  // (small drift is corrected with the playback speed, which causes no buffering) and fade the clip
+  // out while they last. The page layout stays, only the video fades.
+  const OVERLAY_MS = 4500;
+  function hold(ms = OVERLAY_MS) {
+    if (!cur) return;
+    cur.cleanAt = Math.max(cur.cleanAt || 0, Date.now() + ms);
+    clearTimeout(cur.cleanT); cur.cleanT = setTimeout(evalVisible, cur.cleanAt - Date.now() + 30);
+    evalVisible();
+  }
+
+  // YouTube switches automatic captions on by itself for muted videos. "No track" sticks through
+  // pauses and seeks; unloading the captions module does not.
+  const noCaptions = () => post("setOption", ["captions", "track", {}]);
+
+  // Where the clip should be now. A clip clearly shorter than the song starts over before its end screen.
+  function clipTarget(dur) {
+    const e = expectedTime(), song = Number(P.data?.item?.duration?.milliseconds || P.data?.item?.metadata?.duration || 0) / 1000;
+    return dur > 20 && e > dur - 3 && song - dur > 12 ? e % (dur - 3) : e;
+  }
+  function clipTime() {
+    const i = cur.info, age = (Date.now() - cur.lastTAt) / 1000;
+    return (i.currentTime || 0) + (cur.stalled || i.playerState === 2 || !cur.lastTAt ? 0 : Math.min(age, 1.5) * cur.rate);
+  }
+
   window.addEventListener("message", (ev) => {
     if (!cur || ev.source !== cur.iframe?.contentWindow) return;
     let d; try { d = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data; } catch { return; }
     if (!d) return;
+    if (d.event === "onApiChange") noCaptions();
+    const st0 = cur.info.playerState;
     if (d.event === "infoDelivery" && d.info) {
       Object.assign(cur.info, d.info);
-      if (!cur.ready) { cur.ready = true; post("mute"); post("unloadModule", ["captions"]); syncNow(true); }
+      if (!cur.ready) { cur.ready = true; post("mute"); noCaptions(); syncNow(true); }
     }
     if (d.event === "onStateChange" && typeof d.info === "number") cur.info.playerState = d.info;
-    const i = cur.info, now = Date.now();
+    const i = cur.info, now = Date.now(), st = i.playerState;
+    if (st !== st0) {
+      cur.stalled = st === 3;
+      if (st === 3 || (st === -1 && st0 === 1) || (st === 1 && (st0 === 2 || st0 === 3))) hold();
+      if (st === 1) noCaptions();
+    }
     if (typeof i.currentTime === "number" && i.currentTime !== cur.lastT) {
+      const jump = Math.abs(i.currentTime - cur.lastT - ((now - cur.lastTAt) / 1000) * cur.rate);
       if (!cur.lastTAt || now - cur.lastTAt > 4000) cur.moveStart = now;
+      if (jump > 3 && now - (cur.lastSeekAt || 0) > 3000) { cur.lastSeekAt = 0; cur.seeks = 0; hold(); } // an ad ended: catch up at once
       cur.lastT = i.currentTime; cur.lastTAt = now;
     }
     evalVisible();
@@ -288,39 +361,65 @@
     const vidOk = !i.videoData || !i.videoData.video_id || i.videoData.video_id === cur.vid;
     const durOk = !cur.dur || !i.duration || Math.abs(i.duration - cur.dur) < 4;
     const now = Date.now();
-    const moving = now - cur.lastTAt < 4000 && now - cur.moveStart > 2500;
+    const moving = now - cur.lastTAt < 1800 && now - cur.moveStart > 2500;
     // Pre-roll ads report their own time under the clip's id and ignore seeks, so an
     // ad never lines up with the track position: require the clip to be in sync.
-    const exp = expectedTime();
-    const clipNow = (i.currentTime || 0) + Math.min((now - cur.lastTAt) / 1000, 1.5);
-    const inSync = (cur.dur && exp > cur.dur - 2) || Math.abs(clipNow - exp) < 3.5;
+    const target = clipTarget(cur.dur);
+    const inSync = Math.abs(clipTime() - target) < 3.5;
+    const beforeEnd = !cur.dur || target < cur.dur - 1;
     // Moving but out of sync for a while: YouTube is playing an ad. Say so once.
-    if (moving && !inSync && P.isPlaying()) {
+    if (moving && !inSync && beforeEnd && P.isPlaying()) {
       cur.adSince = cur.adSince || now;
-      if (!cur.adNotified && now - cur.adSince > 4000) { cur.adNotified = true; Spicetify.showNotification?.("Идёт реклама YouTube, клип появится после неё"); }
+      if (!cur.adNotified && now - cur.adSince > 7000) { cur.adNotified = true; Spicetify.showNotification?.("Идёт реклама YouTube, клип появится после неё"); }
     } else if (inSync) cur.adSince = 0;
-    return vidOk && durOk && i.playerState !== 0 && (i.currentTime || 0) > 0.2 && moving && inSync;
+    const ok = vidOk && durOk && i.playerState !== 0 && !cur.stalled && (i.currentTime || 0) > 0.2 && moving && inSync && beforeEnd;
+    if (ok) learnShape();
+    return ok && !cur.shapeBusy && now >= cur.cleanAt;
   }
   function evalVisible() {
     if (!cur || document.hidden) return;
-    const shown = cur.page.classList.contains("mvbg-active");
-    setActive(realVideoPlaying() || (shown && !P.isPlaying()));
+    const c = cur.page.classList, shown = c.contains("mvbg-active");
+    if (realVideoPlaying()) { cur.badSince = 0; c.remove("mvbg-hold"); if (!shown) setActive(true); return; }
+    if (!shown) return;
+    if (!P.isPlaying() && Date.now() >= cur.cleanAt) return; // paused: keep the frozen picture (or the faded state)
+    c.add("mvbg-hold");
+    if (!P.isPlaying()) { cur.badSince = 0; return; }
+    cur.badSince = cur.badSince || Date.now();
+    if (Date.now() - cur.badSince > 15000) { setActive(false); c.remove("mvbg-hold"); cur.badSince = 0; } // long gap (ads): back to Spicy's own layout
   }
+
+  // Fades the clip out first, then runs the command that would bring YouTube's buttons up.
+  function quietly(fn) {
+    const me = cur; hold(OVERLAY_MS + 300);
+    clearTimeout(cur.cmdT); cur.cmdT = setTimeout(() => { if (cur === me) fn(); }, 280);
+  }
+  function setRate(r) { if (cur.rate !== r) { cur.rate = r; post("setPlaybackRate", [r]); } }
 
   function syncNow(force) {
     if (!cur?.ready || document.hidden) return; // hidden window: the engine pauses the clip anyway
-    if (!P.isPlaying()) { post("pauseVideo"); return; }
-    if (Date.now() - cur.lastTAt > 1500) post("playVideo");
-    const exp = expectedTime();
-    if (cur.dur && exp > cur.dur - 1) return; // past the clip's end: let it loop freely
-    const now = (cur.info.currentTime || 0) + Math.min((Date.now() - cur.lastTAt) / 1000, 1.5);
-    const sinceSeek = Date.now() - (cur.lastSeekAt || 0);
-    // Re-sync well inside the 3.5 s "visible" window. It used to wait for a 4 s drift, so a clip
-    // that settled 3.5-4 s behind (common after a mid-roll ad) was hidden for good and kept
-    // reporting an ad.
-    if ((force && sinceSeek > 1500) || (Math.abs(now - exp) > 1.5 && sinceSeek > 6000)) {
-      cur.lastSeekAt = Date.now();
-      post("seekTo", [exp + (cur.ready ? 0.8 : 0), true]); // small lead to absorb buffering
+    const now = Date.now(), sinceSeek = now - (cur.lastSeekAt || 0);
+    if (!P.isPlaying()) { if (cur.info.playerState !== 2) post("pauseVideo"); cur.wasPaused = true; return; }
+    const target = clipTarget(cur.dur), d = target - clipTime(), far = Math.abs(d);
+    if (cur.dur && target > cur.dur - 1) return; // the clip is over, the song goes on for a moment
+    const stuck = now - cur.lastTAt > 1500;
+    if (cur.wasPaused || (stuck && now - (cur.lastPlayAt || 0) > 4000)) {
+      cur.lastPlayAt = now;
+      if (cur.wasPaused && far < 3) { cur.wasPaused = false; quietly(() => post("playVideo")); return; }
+      if (!cur.wasPaused) post("playVideo");
+    }
+    // After a seek has settled, remember how late it landed and aim further ahead next time.
+    if (cur.landing && now > cur.landing && !stuck) { cur.landing = 0; if (far < 4) cur.lead = Math.min(3, Math.max(0, cur.lead + d)); }
+    if (far < 3 && !(force && far > 1.5)) {
+      if (far < (cur.rate === 1 ? 0.35 : 0.12)) setRate(1); else setRate(1 + Math.sign(d) * (far > 1 ? 0.25 : 0.1));
+      return;
+    }
+    // Far off: a real seek. Each one re-buffers, so back off when they do not help (slow network, ads).
+    const wait = [5000, 8000, 15000, 30000, 60000][Math.min(cur.seeks, 4)];
+    if (sinceSeek > 120000) cur.seeks = 0;
+    if ((force && sinceSeek > 1500) || cur.wasPaused || sinceSeek > wait) {
+      cur.wasPaused = false; cur.lastSeekAt = now; cur.seeks = force ? 0 : cur.seeks + 1; cur.landing = now + 2500;
+      setRate(1);
+      quietly(() => { post("seekTo", [clipTarget(cur.dur) + cur.lead, true]); post("playVideo"); });
     }
   }
 
@@ -505,8 +604,8 @@
 
   // ---------- wiring ----------
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden || !cur) return;
-    cur.moveStart = Date.now(); cur.lastSeekAt = 0;
+    if (document.hidden || !cur || !P.isPlaying()) return;
+    cur.moveStart = Date.now(); cur.lastSeekAt = 0; hold();
     post("playVideo"); syncNow(true);
   });
   P.addEventListener("songchange", () => { unmount(); setTimeout(mount, 300); });
@@ -522,8 +621,8 @@
     if (!page) { if (cur) unmount(); return; }
     if (!page.querySelector("#MusicVideoToggle")) updateButton();
     if (!cur || cur.page !== page || !cur.layer.isConnected || cur.uri !== P.data?.item?.uri) { if (!mountPending) mount(); }
-    else { syncNow(false); evalVisible(); }
+    else { if (P.isPlaying()) noCaptions(); syncNow(false); evalVisible(); }
   }, 2000);
 
-  window.MusicVideoBg = { get state() { return cur && { uri: cur.uri, vid: cur.vid, dur: cur.dur, lb: cur.lb, info: cur.info, shown: cur.page.classList.contains("mvbg-active") }; }, cache: loadCache, remount: () => { unmount(); mount(); } };
+  window.MusicVideoBg = { get state() { return cur && { uri: cur.uri, vid: cur.vid, dur: cur.dur, ar: cur.ar, bars: cur.bars, rate: cur.rate, lead: cur.lead, seeks: cur.seeks, drift: +(clipTarget(cur.dur) - clipTime()).toFixed(2), info: cur.info, shown: cur.page.classList.contains("mvbg-active") && !cur.page.classList.contains("mvbg-hold") }; }, cache: loadCache, remount: () => { unmount(); mount(); } };
 })();
