@@ -304,12 +304,76 @@
     setTimeout(() => loadYaml().catch(() => {}), 8000);
   })();
 
+  // ---------- faster start ----------
+  // Open the connections Spicy needs one after another during its start, all at once.
+  for (const host of ["public.storage.spicylyrics.org", "api.spicylyrics.org", "pkgs.spikerko.org", "fonts.spikerko.org", "raw.githubusercontent.com"]) {
+    const link = Object.assign(document.createElement("link"), { rel: "preconnect", href: "https://" + host, crossOrigin: "anonymous" });
+    document.head.appendChild(link);
+  }
+
+  // Spicy loads its Japanese dictionary (Kuromoji) at every start, whatever the language of the song, and
+  // unpacks it with a JavaScript gunzip on the main thread (about 0.8 s) just while the page is being built.
+  // Hold it back until a song with Japanese text comes up (Spicy waits up to 5 s for it then, it needs about 1 s),
+  // and let the browser unpack it off the main thread: the page then gets a gzip file with stored (uncompressed)
+  // blocks, which it only copies.
+  const DICT = "https://kuromoji.pkgs.spikerko.org/";
+  const KANA = /[\u3040-\u30ff]/;
+  let releaseDict;
+  const dictReleased = new Promise((r) => (releaseDict = r));
+  // Everywhere Spicy can take lyrics from: its server (see the fetch hook), its cache, its local library.
+  async function checkJapanese() {
+    const item = window.Spicetify?.Player?.data?.item;
+    const id = trackId(item);
+    if (!id) return;
+    if (KANA.test([item.name, item.metadata?.title, item.metadata?.artist_name, item.metadata?.album_title].join(" "))) return releaseDict();
+    try {
+      if (KANA.test((await mgr.getRaw(item.uri)) || "")) return releaseDict();
+      for (const n of await caches.keys()) {
+        if (!n.startsWith("SpicyLyrics_LyricsStore")) continue;
+        const hit = await (await caches.open(n)).match(location.origin + "/" + id);
+        if (hit && KANA.test(await hit.text())) return releaseDict();
+      }
+    } catch {}
+  }
+  (function hook(tries = 0) {
+    if (!window.Spicetify?.Player?.data?.item && tries < 120) return setTimeout(() => hook(tries + 1), 250);
+    Spicetify.Player?.addEventListener?.("songchange", () => checkJapanese());
+    checkJapanese();
+  })();
+  function storedGzip(raw, trailer) {
+    const blocks = Math.max(1, Math.ceil(raw.length / 65535)), out = new Uint8Array(10 + raw.length + blocks * 5 + 8);
+    out.set([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+    let o = 10;
+    for (let i = 0; i < blocks; i++) {
+      const part = raw.subarray(i * 65535, (i + 1) * 65535), n = part.length;
+      out.set([i === blocks - 1 ? 1 : 0, n & 255, n >> 8, ~n & 255, (~n >> 8) & 255], o);
+      out.set(part, o + 5);
+      o += 5 + n;
+    }
+    out.set(trailer, o); // CRC32 and size of the unpacked data, unchanged
+    return out;
+  }
+  async function dictionaryFile(input, init) {
+    await dictReleased;
+    const res = await fetchOrig(input, init);
+    if (!res.ok || !window.DecompressionStream) return res;
+    try {
+      const packed = new Uint8Array(await res.clone().arrayBuffer());
+      const raw = new Uint8Array(await new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+      return new Response(storedGzip(raw, packed.slice(-8)), { status: 200 });
+    } catch (e) {
+      console.warn(TAG, "dictionary", e);
+      return res;
+    }
+  }
+
   // ---------- intercept the Spicy server answer ----------
   const fetchOrig = window.fetch.bind(window);
   window.fetch = async function (input, init) {
     let trackId = null, idx = -1;
     try {
       const url = typeof input === "string" ? input : input?.url;
+      if (url?.startsWith(DICT) && url.endsWith(".gz")) return dictionaryFile(input, init);
       if (url?.startsWith(API) && typeof init?.body === "string") {
         const queries = JSON.parse(init.body).queries || [];
         idx = queries.findIndex((q) => q.operation === "lyrics");
@@ -320,7 +384,9 @@
     const res = await fetchOrig(input, init);
     if (!trackId || !res.ok) return res;
     try {
-      const data = JSON.parse(await res.clone().text());
+      const answer = await res.clone().text();
+      if (KANA.test(answer)) releaseDict();
+      const data = JSON.parse(answer);
       const job = (data.queries || []).find((j) => String(j.operationId) === String(idx));
       if (!job?.result) return res;
       const status = job?.result?.httpStatus;
